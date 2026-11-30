@@ -30,12 +30,16 @@ use std::path::PathBuf;
 
 use crate::ipc_subscriptions::SubscriptionLink;
 
+use deepmsg_core::logbuffer::logfile::LogFile;
+
 use deepmsg_cnc::{CounterManager, CounterRegions};
 
 use crate::ipc_publications::{AddError, Now};
 use crate::native_resource_agent::{AgentHandle, Completion};
 use crate::protocol::SetupFrame;
-use crate::publication_image::{ImageCounters, ImageState, PublicationImage};
+use crate::publication_image::{
+    ImageCleaner, ImageCounters, ImageState, PublicationImage, stream_start,
+};
 use crate::receiver::ReceiverProxy;
 use crate::{position as counter_position, sys};
 
@@ -193,6 +197,11 @@ fn image_group_semantics(
 /// The images a driver owns.
 pub struct PublicationImages {
     images: Vec<PublicationImageRecord>,
+    /// The conductor's cleaning half, one per image with a log buffer to zero
+    /// ([`ImageCleaner`]). Beside the records rather than in them because a
+    /// record is `Clone` — the conductor hands copies to callers — and a
+    /// second mapping is not.
+    cleaners: Vec<ImageCleaner>,
     pending: Vec<PendingImage>,
     /// The driver's one native resource agent, through which log buffers are
     /// asked for. The **conductor** owns the agent and the thread behind it;
@@ -207,6 +216,7 @@ impl PublicationImages {
     pub fn start(agent: AgentHandle) -> Self {
         Self {
             images: Vec::new(),
+            cleaners: Vec::new(),
             pending: Vec::new(),
             agent,
             completed: Vec::new(),
@@ -609,6 +619,38 @@ impl PublicationImages {
             image.invalidate(&reason);
         }
 
+        // The conductor's cleaning half: a second mapping of the same log
+        // buffer — the pages are the receiver's, this is another address for
+        // them — and the handle to the slowest-reader position the receiver
+        // writes. The reference cleans on the conductor
+        // (`aeron_driver_conductor.c:3392` calls the rebuild that cleans at
+        // `aeron_publication_image.c:551`); this is where that half lives.
+        let (initial_position, bits) = stream_start(&pending.setup);
+        let min_position = image.min_position_handle();
+        let Ok(cleaner_log) = LogFile::open(
+            &pending.path,
+            pending.setup.term_length,
+            config.layout.page_size,
+        ) else {
+            faults.push((
+                deepmsg_cnc::command::ERROR_CODE_GENERIC_ERROR,
+                format!(
+                    "stream_id={} session_id={} (the image's second mapping could not be opened)",
+                    pending.setup.stream_id, pending.setup.session_id
+                ),
+            ));
+
+            return None;
+        };
+        let cleaner = ImageCleaner::new(
+            pending.registration_id,
+            cleaner_log,
+            pending.setup.term_length,
+            bits,
+            min_position,
+            initial_position,
+        );
+
         if receiver.add_image(Box::new(image)).is_err() {
             return None;
         }
@@ -632,6 +674,7 @@ impl PublicationImages {
             refcount: 0,
             setup_flags: pending.setup_flags,
         });
+        self.cleaners.push(cleaner);
 
         Some(pending.registration_id)
     }
@@ -656,6 +699,20 @@ impl PublicationImages {
         {
             image.refcount -= 1;
         }
+    }
+
+    /// The conductor's pass over the image cleaners: zero the terms every
+    /// image's slowest reader has finished with
+    /// (`aeron_publication_image_clean_buffer_to`, `:430-451`). Answers how
+    /// many images did work, for the conductor's cycle counter.
+    pub fn clean(&mut self) -> usize {
+        let mut work = 0;
+
+        for cleaner in &mut self.cleaners {
+            work += usize::from(cleaner.clean());
+        }
+
+        work
     }
 
     /// Where the image has got to (`rcv-pos`): the *upper* bound of the join
@@ -731,6 +788,9 @@ impl PublicationImages {
             .iter()
             .position(|image| image.registration_id == registration_id)?;
 
+        self.cleaners
+            .retain(|cleaner| cleaner.registration_id != registration_id);
+
         Some(self.images.swap_remove(index))
     }
 
@@ -738,6 +798,7 @@ impl PublicationImages {
     /// not this manager's to stop.
     pub fn close(&mut self) {
         self.images.clear();
+        self.cleaners.clear();
         self.pending.clear();
     }
 }
