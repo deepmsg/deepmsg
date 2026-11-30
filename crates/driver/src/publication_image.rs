@@ -87,38 +87,6 @@ pub const IMAGE_SM_EOS_MULTIPLE: i64 = 5;
 /// that same negative number, not the unsigned one.
 pub const RESPONSE_NULL_SESSION_ID: i64 = 0xF000_0000_0000_0000u64 as i64;
 
-/// How much of the term buffer one pass may zero behind the slowest reader.
-///
-/// The reference zeroes the whole of what a status message leaves behind, in
-/// the same breath as that message (`aeron_publication_image.c:556`). With
-/// `aeron.rcv.initial.window.length` at 2 MiB the status message is owed every
-/// quarter window, so that is a 512 KiB `memset` — and it runs **on the
-/// conductor**, where nothing is waiting on it, while ours runs on the receiver
-/// thread, where everything is. Measured on this bench: 512 KiB costs 15-18 µs,
-/// it happens 122 times a second at 501K:32 and 367 times at 301K:288 (it is
-/// driven by the byte rate), and it is the whole of the gap between our p99 and
-/// the reference's — 3.49% of the receiver thread at 301K against the
-/// reference's zero.
-///
-/// Chunking it is not what the reference does, and the difference is only
-/// *when*: the end state is the same bytes zeroed, because
-/// [`PublicationImage::clean_buffer_to`] already cleans towards a position and
-/// stops at a term boundary. What it buys is that no message waits more than
-/// this much of the thread — 16 KiB is about 0.5 µs — instead of 15-18 µs.
-///
-/// The margin makes it safe: the region is `[clean_position, min_sub_pos -
-/// term_length)`, and every reader is at or ahead of `min_sub_pos`, so nothing
-/// reads there; the only writer is this thread, since `insert_packet` and this
-/// are both the receiver's. The intermediate states chunking creates are states
-/// no one can observe.
-///
-/// Capacity is not a concern: a pass may clean this much and there are 1.4
-/// million passes a second, against the 193 MB/s the busiest rate here asks
-/// for.
-///
-/// [`PublicationImage::clean_buffer_to`]: Self::clean_buffer_to
-pub const CLEAN_BYTES_PER_PASS: i64 = 16 * 1024;
-
 /// The three outcomes of the untethered state machine. They live with the
 /// positions they are about ([`crate::subscribable::UntetheredEvent`]) because
 /// a publication's own readers reach them too, not just an image's.
@@ -1318,10 +1286,9 @@ impl PublicationImage {
         {
             // A term behind the slowest reader is a term that reader is done
             // with. The reference cleans it here, in the same breath as the
-            // status message that reports it (`:556`); this notes what is owed
-            // and lets [`Self::clean_buffer_ahead`] pay it off a chunk at a
-            // time from the pass that is already running — see
-            // [`CLEAN_BYTES_PER_PASS`] for why, and what it costs.
+            // status message that reports it (`:551`); the bytes are paid off
+            // a pass at a time by [`Self::clean_buffer_ahead`], which runs on
+            // every pass.
             self.clean_target = min_sub_pos - i64::from(self.term_length.unsigned_abs() as i32);
             self.clean_buffer_ahead();
             self.schedule_status_message(min_sub_pos, window_length, counters, regions, now_ns);
@@ -1362,19 +1329,35 @@ impl PublicationImage {
     /// sees a zero length stops, and one that already saw the old length finds
     /// the bytes it describes still untouched. Zeroing the length first would
     /// let a reader see a frame whose body had been cleared underneath it.
-    /// Zero the next chunk of what the slowest reader is done with.
+    /// Zero everything the slowest reader is done with, up to the target.
     ///
-    /// Called every pass from the thread that already walks the images — the
-    /// reference's per-pass conversion of a single `clean_buffer_to` into a
-    /// step towards the same position. Nothing happens on the passes that have
-    /// not accumulated a chunk's worth, which is all but about one in a
-    /// hundred.
+    /// Called every pass from the thread that already walks the images. **The
+    /// target, not a fixed step.** The reference zeroes what the slowest
+    /// reader has finished in the same breath as its status message
+    /// (`aeron_publication_image.c:551`), a whole message window at once; this
+    /// pays the same bytes off one pass at a time, so the pass bounds the
+    /// work. A fixed byte budget is not enough, because the stream's byte rate
+    /// moves with the rate and the message length: at 1024 B and 700K the
+    /// ingress is ~762 MB/s, and a budget below what the stream advances
+    /// between two passes lets the frontier fall behind without bound.
+    ///
+    /// Falling behind is not just late, it is **unsafe**. The log has three
+    /// term partitions in cyclic use, so the cell for position `p` is also the
+    /// cell for `p - 3 * term_length`. The frontier stays safe while it is one
+    /// term behind the slowest reader (`min_sub_pos - term_length`); once it
+    /// falls about two terms behind the *reader*, it is zeroing cells whose
+    /// current-lap frames were written about a window ahead of that reader —
+    /// live data. A step boundary that lands inside such a frame leaves its
+    /// length word and zeroes its body, and a reader then sees a valid frame
+    /// with a zeroed payload: the 2026-11-30 700K zero-checksum report.
+    ///
+    /// Cleaning to the target each pass keeps the frontier exactly where the
+    /// reference leaves it. The per-pass cost is the stream's advance since
+    /// the last pass (tens of KiB at 700K); a pass that was held up pays up to
+    /// a term, which is the reference's own per-message cost.
     pub(crate) fn clean_buffer_ahead(&mut self) {
-        if self.clean_target - self.clean_position < CLEAN_BYTES_PER_PASS {
-            return;
-        }
-
-        self.clean_buffer_to(self.clean_position + CLEAN_BYTES_PER_PASS);
+        let target = self.clean_target;
+        self.clean_buffer_to(target);
     }
 
     fn clean_buffer_to(&mut self, position: i64) {
@@ -2944,6 +2927,47 @@ mod tests {
                 .counters
                 .value(&regions, fixture.image.counters.rcv_hwm),
             "the high-water mark does not move for a duplicate"
+        );
+    }
+
+    /// **A clean pass reaches the target, not one fixed step.** The stream can
+    /// advance past a step; a frontier that falls behind lands on the 3-term
+    /// alias of a live frame and can zero its body while leaving its length
+    /// word — the 700K zero-checksum report. A frame 20 KiB out is past the old
+    /// 16 KiB step and must be zeroed by the pass that is told the reader is
+    /// 32 KiB out.
+    #[test]
+    fn one_clean_pass_reaches_everything_the_reader_has_finished() {
+        let mut fixture = Fixture::new();
+        let _reader = add_reader(&mut fixture);
+        let regions = fixture.holder.open();
+        let system = System::new(&fixture.counters, &regions);
+
+        let offset = 20 * 1024_i32;
+        let bytes = packet(INITIAL_TERM_ID, offset, b"a frame past the old step");
+
+        assert!(
+            fixture.image.insert_packet(
+                INITIAL_TERM_ID,
+                offset,
+                &bytes,
+                "127.0.0.1:5555".parse().expect("an address"),
+                DestinationId::FIRST,
+                &system,
+                &fixture.counters,
+                &regions,
+                1_000,
+            ) > 0
+        );
+
+        fixture.image.clean_target = fixture.image.clean_position + 32 * 1024;
+        fixture.image.clean_buffer_ahead();
+
+        let term = fixture.image.log.term(0).expect("a term");
+        assert_eq!(
+            Some(0),
+            Frame::new(&term, usize::try_from(offset).expect("small")).frame_length(),
+            "a frame past the old 16 KiB step is zeroed in the same pass"
         );
     }
 
