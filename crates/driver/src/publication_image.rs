@@ -288,12 +288,10 @@ pub struct PublicationImage {
     /// it (`aeron_driver_conductor.c:3392`), so the receiver's pass never pays
     /// a term-sized `memset`.
     ///
-    /// A value the conductor reads a moment late is safe. Lower than the
-    /// truth means it cleans less. Higher can only come from a reader
-    /// re-entering the set at a lower position, and a reader may be put aside
-    /// only while it is within three quarters of a window of the **highest**
-    /// reader (`check_untethered_subscriptions`), so such a position is still
-    /// above the term the cleaner has finished.
+    /// A value the conductor reads a moment late is safe: every way a reader
+    /// enters this set puts it at or after [`Self::join_position`], so this
+    /// position never falls, and a stale one is a lower bound — the conductor
+    /// cleans less, never more.
     min_position: Arc<AtomicI64>,
     /// The position past which an arrival is an over-run.
     last_overrun_threshold: i64,
@@ -878,6 +876,23 @@ impl PublicationImage {
     /// How far packets have been seen.
     pub fn hwm_position(&self, counters: &CounterManager, regions: &CounterRegions<'_>) -> i64 {
         counters.value(regions, self.counters.rcv_hwm).unwrap_or(0)
+    }
+
+    /// Where a reader that (re-)enters the image starts
+    /// (`aeron_publication_image_join_position`, `.h:376-396`).
+    ///
+    /// The rebuild position, lowered to the slowest **active** reader. It is
+    /// not zero when nobody is active: a reader that re-enters an image starts
+    /// where the image's stream is, not where the stream began, and the
+    /// difference is exactly the state a term-sized cleaning would have
+    /// zeroed. This is also why an image's slowest-reader position never falls:
+    /// every way a reader enters the set puts it at or after this value.
+    pub fn join_position(&self, counters: &CounterManager, regions: &CounterRegions<'_>) -> i64 {
+        let position = self.position(counters, regions);
+
+        self.subscribers
+            .active_position_bounds(counters, regions)
+            .map_or(position, |(min, _)| min.min(position))
     }
 
     /// Take a packet (`aeron_publication_image_insert_packet`, `:740-860`).
@@ -1746,10 +1761,7 @@ impl PublicationImage {
                 TetherState::Resting => {
                     if now_ns > position.time_of_last_update_ns + self.untethered_resting_timeout_ns
                     {
-                        let join_position = self
-                            .subscribers
-                            .min_active_position(counters, regions)
-                            .unwrap_or(0);
+                        let join_position = self.join_position(counters, regions);
 
                         let _ = counters.set_value(regions, position.counter_id, join_position);
                         let _ = self.subscribers.set_state(
@@ -1949,10 +1961,9 @@ pub struct ImageCleaner {
     term_length: i32,
     position_bits_to_shift: u32,
     /// Where the slowest active reader is, written by the receiver's
-    /// [`PublicationImage::track_rebuild`]. A value read a moment late is a
-    /// lower bound or at most three quarters of a window high (the untether
-    /// limit), and either way the readers it names stay above the term this
-    /// cleaner has finished.
+    /// [`PublicationImage::track_rebuild`]. It never falls (every reader
+    /// enters at [`PublicationImage::join_position`] or later), so a value
+    /// read a moment late is a lower bound and the conductor cleans less.
     min_position: Arc<AtomicI64>,
     /// How far the terms have been zeroed behind the readers
     /// (`aeron_publication_image_clean_buffer_to`, `:430-451`).
@@ -3255,6 +3266,64 @@ mod tests {
                 .find_by_counter(untethered)
                 .expect("still attached")
                 .state
+        );
+    }
+
+    /// `aeron_publication_image_on_time_event`'s RESTING arm
+    /// (`aeron_publication_image.c:1258-1262`) seeds the woken reader at
+    /// `aeron_publication_image_join_position`, not at zero: a reader that
+    /// comes back to an image with no other active reader starts where the
+    /// image is (`rcv-pos`). The image's slowest-reader position — the value
+    /// the conductor's cleaning reads — must never fall to the stream's start,
+    /// which is exactly where the terms have already been zeroed.
+    #[test]
+    fn a_resting_reader_wakes_at_the_image_position() {
+        let mut fixture = Fixture::new();
+        let regions = fixture.holder.open();
+
+        // The image has received up to 4096, and its only reader is resting
+        // with its own counter at 0.
+        let counter_id = fixture
+            .counters
+            .allocate(&regions, 4, &[], b"sub-pos", 1)
+            .expect("a counter");
+        let _ = fixture.counters.set_value(&regions, counter_id, 0);
+        let _ = fixture
+            .counters
+            .set_value(&regions, fixture.image.counters.rcv_pos, 4096);
+
+        fixture.image.add_subscriber(TetherablePosition {
+            counter_id,
+            subscription_registration_id: 9,
+            time_of_last_update_ns: 0,
+            state: TetherState::Active,
+            is_tether: false,
+            is_rejoin: true,
+        });
+        let _ = fixture
+            .image
+            .subscribers
+            .set_state(counter_id, TetherState::Resting, 0);
+
+        let events = fixture.image.check_untethered_subscriptions(
+            &mut fixture.counters,
+            &regions,
+            fixture.image.untethered_resting_timeout_ns + 1,
+        );
+
+        assert_eq!(
+            vec![UntetheredEvent::Available {
+                subscription_registration_id: 9,
+                counter_id,
+                join_position: 4096,
+            }],
+            events,
+            "a woken reader joins where the image is, not at the stream's start"
+        );
+        assert_eq!(
+            Some(4096),
+            fixture.counters.value(&regions, counter_id),
+            "the counter is seeded at the join position"
         );
     }
 
