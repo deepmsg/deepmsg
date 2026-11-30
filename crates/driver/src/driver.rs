@@ -440,13 +440,24 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// [`ConductorError`] if the file cannot hold the counters, the rings are
-    /// not rings, the resolver will not start, or the file cannot be published.
+    /// [`ConductorError`] if the send batch exceeds the sender's io vector
+    /// capacity (`aeron_driver.c:902-908`), the file cannot hold the counters,
+    /// the rings are not rings, the resolver will not start, or the file
+    /// cannot be published.
     pub fn new(
         cnc: CncFile,
         config: &DriverConfig,
         affinity: crate::cpuset::CpuAssignment,
     ) -> Result<Self, ConductorError> {
+        // The pair the reference refuses at its driver init: a batch can only
+        // be as large as the vector of buffers the capacity sizes.
+        if config.network_publication_max_messages_per_send > config.sender_io_vector_capacity {
+            return Err(ConductorError::BatchExceedsSenderIoVectorCapacity {
+                max_messages_per_send: config.network_publication_max_messages_per_send,
+                sender_io_vector_capacity: config.sender_io_vector_capacity,
+            });
+        }
+
         let mut conductor = Conductor::without_agents(cnc, config)?;
         let agents = conductor.take_agents();
 

@@ -137,3 +137,48 @@ fn an_invoker_driver_is_driven_by_its_caller() {
 
     prepared.remove().expect("and the directory goes with it");
 }
+
+/// A send batch may not exceed the sender's io vector capacity, and the two
+/// are separate settings a deployment can put in conflict. The reference
+/// refuses the driver init for that pair (`aeron_driver.c:902-908`), and the
+/// words here are its own.
+#[test]
+fn a_send_batch_larger_than_the_sender_io_vector_capacity_is_refused() {
+    let temp = TempDir::new();
+
+    let config = DriverConfig {
+        aeron_dir: temp.0.clone(),
+        network_publication_max_messages_per_send: 5,
+        sender_io_vector_capacity: 2,
+        ..DriverConfig::default()
+    };
+
+    let prepared = dir::prepare(&config, clock::epoch_millis()).expect("prepare the directory");
+    let cnc = CncFile::create(
+        &config.aeron_dir,
+        &CncLayout::default(),
+        &CncIdentity {
+            liveness_timeout_ns: deepmsg_cnc::CLIENT_LIVENESS_TIMEOUT_NS_DEFAULT,
+            start_timestamp_ms: clock::epoch_millis(),
+            pid: i64::from(std::process::id()),
+        },
+    )
+    .expect("create the CnC file");
+
+    let error = match Driver::new(
+        cnc,
+        &config,
+        deepmsg_driver::cpuset::CpuAssignment::default(),
+    ) {
+        Ok(_) => panic!("the driver took a pair the reference refuses"),
+        Err(error) => error,
+    };
+
+    assert_eq!(
+        "network_publication_max_messages_per_send may not exceed \
+         sender_io_vector_capacity (2): value=5",
+        error.to_string()
+    );
+
+    prepared.remove().expect("and the directory goes with it");
+}

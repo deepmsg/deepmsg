@@ -440,12 +440,13 @@ impl NetworkPublication {
             log,
             counters,
             // Clamped where the reference clamps it — its context setter
-            // refuses anything above `AERON_NETWORK_PUBLICATION_MAX_MESSAGES_PER_SEND`
-            // (`aeron_driver_context.c:3483-3485`), which is the sixty-four
-            // `send_data`'s batch arrays are sized to (1.54.2; it was 16). The setting is not read
-            // here yet, so this is the default four and the clamp cannot bite
-            // today; it is here so that adding the setting cannot turn a batch
-            // into an out-of-bounds write.
+            // clamps anything above `AERON_NETWORK_PUBLICATION_MAX_MESSAGES_PER_SEND`
+            // (`aeron_driver_context.c:3479-3485`), which is the sixty-four
+            // `send_data`'s batch arrays are sized to (1.54.2; it was 16). The
+            // setting is read from `aeron.network.publication.max.messages.per.send`
+            // and already bounded to one to sixty-four when the configuration
+            // resolves; the clamp is repeated where the index is formed so
+            // that no caller can turn a batch into an out-of-bounds write.
             max_messages_per_send: max_messages_per_send.min(crate::sys::socket::MAX_BATCH),
             term_length: params.term_length,
             position_bits_to_shift,

@@ -251,6 +251,13 @@ pub enum ConductorError {
     /// start, because a driver whose resolver is not the one it was configured
     /// with is a driver that resolves something else.
     Resolver(String),
+    /// The send batch the settings name is larger than the sender's io vector
+    /// capacity. The reference fails its driver init for the same pair
+    /// (`aeron_driver.c:902-908`).
+    BatchExceedsSenderIoVectorCapacity {
+        max_messages_per_send: usize,
+        sender_io_vector_capacity: usize,
+    },
 }
 
 impl std::fmt::Display for ConductorError {
@@ -269,6 +276,15 @@ impl std::fmt::Display for ConductorError {
             Self::Agent(error) => write!(f, "the native resource agent did not start: {error}"),
             Self::Sender(error) => write!(f, "the sender thread did not start: {error}"),
             Self::LossReport(error) => write!(f, "the loss report file could not be made: {error}"),
+            Self::BatchExceedsSenderIoVectorCapacity {
+                max_messages_per_send,
+                sender_io_vector_capacity,
+            } => write!(
+                f,
+                "network_publication_max_messages_per_send may not exceed \
+                 sender_io_vector_capacity ({sender_io_vector_capacity}): \
+                 value={max_messages_per_send}"
+            ),
         }
     }
 }
@@ -282,7 +298,8 @@ impl std::error::Error for ConductorError {
             Self::NoCommandRing
             | Self::NoEventRing
             | Self::NoCounterRegions
-            | Self::Resolver(_) => None,
+            | Self::Resolver(_)
+            | Self::BatchExceedsSenderIoVectorCapacity { .. } => None,
         }
     }
 }
