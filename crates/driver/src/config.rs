@@ -359,10 +359,21 @@ pub const SENDER_IO_VECTOR_CAPACITY_DEFAULT: usize = 4;
 pub const IO_VECTOR_CAPACITY_MAX: usize = 64;
 
 /// `AERON_NETWORK_PUBLICATION_MAX_MESSAGES_PER_SEND_DEFAULT`
-/// (`aeron_driver_context.c:244`), which is clamped to
-/// [`crate::media::udp_transport`]'s sixteen by the context setter
-/// (`:3479-3485`).
+/// (`aeron_driver_context.c:244`): how many datagrams one send batch carries
+/// when the deployment names none.
 pub const NETWORK_PUBLICATION_MAX_MESSAGES_PER_SEND_DEFAULT: usize = 4;
+
+/// `AERON_NETWORK_PUBLICATION_MAX_MESSAGES_PER_SEND`
+/// (`aeron_driver_context.h:57`): the most datagrams one send batch may carry.
+/// Sixty-four since 1.54.2; it was sixteen. The context setter clamps the
+/// setting to it (`aeron_driver_context.c:3479-3485`) and the send loop's
+/// `iovec` array is sized by it (`aeron_network_publication.c:515`).
+///
+/// It is also the batch this build's socket shim holds
+/// ([`crate::sys::socket::MAX_BATCH`]), which is where
+/// [`crate::network_publication::NetworkPublication`] clamps a batch before it
+/// indexes its arrays.
+pub const NETWORK_PUBLICATION_MAX_MESSAGES_PER_SEND_LIMIT: usize = 64;
 
 /// `AERON_SEND_TO_STATUS_POLL_RATIO_DEFAULT` (`aeron_driver_context.c:200`).
 pub const SEND_TO_STATUS_POLL_RATIO_DEFAULT: u8 = 6;
@@ -893,7 +904,7 @@ pub struct DriverConfig {
     pub receiver_window_length: i32,
     /// How many datagrams one send batch may carry
     /// (`aeron.network.publication.max.messages.per.send`, default four, one
-    /// to sixteen).
+    /// to [`NETWORK_PUBLICATION_MAX_MESSAGES_PER_SEND_LIMIT`]).
     pub network_publication_max_messages_per_send: usize,
     /// How many sender passes go by between two polls of the control sockets
     /// (`aeron.send.to.sm.poll.ratio`, [`SEND_TO_STATUS_POLL_RATIO_DEFAULT`]).
@@ -1761,6 +1772,18 @@ impl DriverConfig {
                 u64::try_from(IO_VECTOR_CAPACITY_MAX).unwrap_or(u64::MAX),
             )?;
         }
+        if let Some(value) = get(&Setting::NETWORK_PUBLICATION_MAX_MESSAGES_PER_SEND) {
+            // The reference's bounds (`aeron_driver_context.c:1128-1133`), and
+            // its setter clamps to the same pair (`:3479-3485`). The batch may
+            // not exceed the sender's io vector capacity either, but that pair
+            // is checked at driver init (`aeron_driver.c:902-908`), not here.
+            config.network_publication_max_messages_per_send = parse_bounded_usize(
+                &Setting::NETWORK_PUBLICATION_MAX_MESSAGES_PER_SEND,
+                &value,
+                1,
+                u64::try_from(NETWORK_PUBLICATION_MAX_MESSAGES_PER_SEND_LIMIT).unwrap_or(u64::MAX),
+            )?;
+        }
         if let Some(value) = get(&Setting::SOCKET_MULTICAST_TTL) {
             // The reference's bounds are a `uint8_t`'s: `0..255`, refused
             // rather than clamped (`aeron_driver_context.c:775-779`).
@@ -2514,6 +2537,14 @@ impl Setting {
     const SENDER_IO_VECTOR_CAPACITY: Self = Self {
         property: "sender.io.vector.capacity",
         env: "AERON_SENDER_IO_VECTOR_CAPACITY",
+    };
+    /// `aeron.network.publication.max.messages.per.send`
+    /// (`aeron_driver_context.h:232`, environment variable
+    /// `AERON_NETWORK_PUBLICATION_MAX_MESSAGES_PER_SEND`, `aeronmd.h:979`,
+    /// read at `aeron_driver_context.c:1128-1133`).
+    const NETWORK_PUBLICATION_MAX_MESSAGES_PER_SEND: Self = Self {
+        property: "network.publication.max.messages.per.send",
+        env: "AERON_NETWORK_PUBLICATION_MAX_MESSAGES_PER_SEND",
     };
     /// `aeron.socket.multicast.ttl` (`aeronmd.h:249`, read at `:775-779`).
     const SOCKET_MULTICAST_TTL: Self = Self {
@@ -5775,6 +5806,53 @@ mod tests {
             assert!(
                 parse_size64(&Setting::ERROR_BUFFER_LENGTH, bad).is_err(),
                 "{bad} is not a size"
+            );
+        }
+    }
+
+    /// `aeron.network.publication.max.messages.per.send` decides how many
+    /// datagrams one send batch carries: default four, one to sixty-four
+    /// (`aeron_driver_context.c:244`, `aeron_driver_context.h:57`).
+    ///
+    /// The field and its default were carried since the network data plane
+    /// (P1-4) but the setting was never read, so a deployment that named it
+    /// silently kept four — which is how a 2/2 send batch measured as an
+    /// unlimited cpp against a rust arm that never left four (2026-11-30).
+    #[test]
+    fn the_send_batch_is_read_and_bounded_the_way_the_reference_bounds_it() {
+        let defaults = DriverConfig::default();
+        assert_eq!(4, defaults.network_publication_max_messages_per_send);
+
+        for name in [
+            "aeron.network.publication.max.messages.per.send",
+            "deepmsg.network.publication.max.messages.per.send",
+        ] {
+            let config = resolve(&[("aeron.dir", "/tmp/aeron-test"), (name, "8")])
+                .expect("the setting resolves");
+            assert_eq!(
+                8, config.network_publication_max_messages_per_send,
+                "{name} is read"
+            );
+        }
+
+        let config = resolve_with_env(
+            &[],
+            &[
+                ("AERON_DIR", "/tmp/aeron-test"),
+                ("AERON_NETWORK_PUBLICATION_MAX_MESSAGES_PER_SEND", "16"),
+            ],
+        )
+        .expect("the environment name resolves");
+        assert_eq!(16, config.network_publication_max_messages_per_send);
+
+        for refused in ["0", "65"] {
+            assert!(
+                resolve(&[
+                    ("aeron.dir", "/tmp/aeron-test"),
+                    ("aeron.network.publication.max.messages.per.send", refused),
+                ])
+                .is_err(),
+                "{refused} is outside the reference's one to sixty-four"
             );
         }
     }
