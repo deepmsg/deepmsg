@@ -32,6 +32,8 @@
 //! both sides actually share.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use deepmsg_cnc::command::ERROR_CODE_IMAGE_REJECTED;
 use deepmsg_cnc::{CounterManager, CounterRegions};
@@ -277,13 +279,20 @@ pub struct PublicationImage {
     next_sm_receiver_window_length: i32,
     /// What the last status message said, which is what bounds an over-run.
     last_sm_position: i64,
-    /// How far the terms have been zeroed behind the readers
-    /// (`aeron_publication_image_clean_buffer_to`, `:430-451`).
-    clean_position: i64,
-    /// How far they are *owed* being zeroed: the position the last status
-    /// message left the slowest reader done with. [`Self::clean_buffer_ahead`]
-    /// walks `clean_position` towards it a chunk at a time.
-    clean_target: i64,
+    /// The slowest active reader's position, handed to the conductor's
+    /// [`ImageCleaner`] (`aeron_publication_image_clean_buffer_to`,
+    /// `:430-451`).
+    ///
+    /// The image owns the authoritative subscriber set, so it is the value's
+    /// producer; the cleaning runs on the conductor, where the reference runs
+    /// it (`aeron_driver_conductor.c:3392`), so the receiver's pass never pays
+    /// a term-sized `memset`.
+    ///
+    /// A value the conductor reads a moment late is safe: every way a reader
+    /// enters this set puts it at or after [`Self::join_position`], so this
+    /// position never falls, and a stale one is a lower bound — the conductor
+    /// cleans less, never more.
+    min_position: Arc<AtomicI64>,
     /// The position past which an arrival is an over-run.
     last_overrun_threshold: i64,
     /// The change number the last status message was sent for.
@@ -564,8 +573,7 @@ impl PublicationImage {
             congestion_control,
             next_sm_receiver_window_length: window,
             last_sm_position: initial_position,
-            clean_position: initial_position,
-            clean_target: initial_position,
+            min_position: Arc::new(AtomicI64::new(initial_position)),
             last_overrun_threshold: initial_position + i64::from(setup.term_length / 2),
             last_sm_change_number: 0,
             sm_change_number: 0,
@@ -710,6 +718,13 @@ impl PublicationImage {
     /// Counters' ids, for the conductor's record.
     pub const fn counters(&self) -> ImageCounters {
         self.counters
+    }
+
+    /// The handle the conductor's [`ImageCleaner`] reads: this image's slowest
+    /// active reader, as of the last [`Self::track_rebuild`].
+    #[must_use]
+    pub fn min_position_handle(&self) -> Arc<AtomicI64> {
+        Arc::clone(&self.min_position)
     }
 
     /// Whether this image asks for the frames it is missing, or fills the holes
@@ -861,6 +876,23 @@ impl PublicationImage {
     /// How far packets have been seen.
     pub fn hwm_position(&self, counters: &CounterManager, regions: &CounterRegions<'_>) -> i64 {
         counters.value(regions, self.counters.rcv_hwm).unwrap_or(0)
+    }
+
+    /// Where a reader that (re-)enters the image starts
+    /// (`aeron_publication_image_join_position`, `.h:376-396`).
+    ///
+    /// The rebuild position, lowered to the slowest **active** reader. It is
+    /// not zero when nobody is active: a reader that re-enters an image starts
+    /// where the image's stream is, not where the stream began, and the
+    /// difference is exactly the state a term-sized cleaning would have
+    /// zeroed. This is also why an image's slowest-reader position never falls:
+    /// every way a reader enters the set puts it at or after this value.
+    pub fn join_position(&self, counters: &CounterManager, regions: &CounterRegions<'_>) -> i64 {
+        let position = self.position(counters, regions);
+
+        self.subscribers
+            .active_position_bounds(counters, regions)
+            .map_or(position, |(min, _)| min.min(position))
     }
 
     /// Take a packet (`aeron_publication_image_insert_packet`, `:740-860`).
@@ -1226,6 +1258,12 @@ impl PublicationImage {
             return None;
         };
 
+        // The one value the conductor's cleaning reads. `min_sub_pos` is the
+        // authoritative slowest-reader position, computed here because the
+        // subscriber set is the image's; the conductor only consumes it
+        // (`aeron_driver_conductor.c:3392` runs the reference's cleaning).
+        self.min_position.store(min_sub_pos, Ordering::Release);
+
         let rcv_pos = counters.value(regions, self.counters.rcv_pos).unwrap_or(0);
         let rebuild_position = rcv_pos.max(max_sub_pos);
 
@@ -1284,13 +1322,6 @@ impl PublicationImage {
             || min_sub_pos > self.next_sm_position + i64::from(threshold)
             || window_length != self.next_sm_receiver_window_length
         {
-            // A term behind the slowest reader is a term that reader is done
-            // with. The reference cleans it here, in the same breath as the
-            // status message that reports it (`:551`); the bytes are paid off
-            // a pass at a time by [`Self::clean_buffer_ahead`], which runs on
-            // every pass.
-            self.clean_target = min_sub_pos - i64::from(self.term_length.unsigned_abs() as i32);
-            self.clean_buffer_ahead();
             self.schedule_status_message(min_sub_pos, window_length, counters, regions, now_ns);
         }
 
@@ -1312,86 +1343,6 @@ impl PublicationImage {
         self.sm_change_number += 1;
 
         let _ = (counters, regions, now_ns);
-    }
-
-    /// Zero the terms the readers have finished with, a chunk at a time
-    /// (`aeron_publication_image_clean_buffer_to`, `:435-456`).
-    ///
-    /// Without this a reused term still holds the frames it held a full buffer
-    /// ago, and `insert_packet`'s "write only into an empty slot" rule — the
-    /// same one the reference's term rebuilder applies
-    /// (`aeron_term_rebuilder.h:30`) — refuses to replace them. The reader
-    /// then walks the *old* frames and returns messages from three terms back,
-    /// with nothing raised and no counter moved.
-    ///
-    /// Everything past the first eight bytes is zeroed first, and the
-    /// frame-length word goes to zero last with a **release**: a reader that
-    /// sees a zero length stops, and one that already saw the old length finds
-    /// the bytes it describes still untouched. Zeroing the length first would
-    /// let a reader see a frame whose body had been cleared underneath it.
-    /// Zero everything the slowest reader is done with, up to the target.
-    ///
-    /// Called every pass from the thread that already walks the images. **The
-    /// target, not a fixed step.** The reference zeroes what the slowest
-    /// reader has finished in the same breath as its status message
-    /// (`aeron_publication_image.c:551`), a whole message window at once; this
-    /// pays the same bytes off one pass at a time, so the pass bounds the
-    /// work. A fixed byte budget is not enough, because the stream's byte rate
-    /// moves with the rate and the message length: at 1024 B and 700K the
-    /// ingress is ~762 MB/s, and a budget below what the stream advances
-    /// between two passes lets the frontier fall behind without bound.
-    ///
-    /// Falling behind is not just late, it is **unsafe**. The log has three
-    /// term partitions in cyclic use, so the cell for position `p` is also the
-    /// cell for `p - 3 * term_length`. The frontier stays safe while it is one
-    /// term behind the slowest reader (`min_sub_pos - term_length`); once it
-    /// falls about two terms behind the *reader*, it is zeroing cells whose
-    /// current-lap frames were written about a window ahead of that reader —
-    /// live data. A step boundary that lands inside such a frame leaves its
-    /// length word and zeroes its body, and a reader then sees a valid frame
-    /// with a zeroed payload: the 2026-11-30 700K zero-checksum report.
-    ///
-    /// Cleaning to the target each pass keeps the frontier exactly where the
-    /// reference leaves it. The per-pass cost is the stream's advance since
-    /// the last pass (tens of KiB at 700K); a pass that was held up pays up to
-    /// a term, which is the reference's own per-message cost.
-    pub(crate) fn clean_buffer_ahead(&mut self) {
-        let target = self.clean_target;
-        self.clean_buffer_to(target);
-    }
-
-    fn clean_buffer_to(&mut self, position: i64) {
-        if position <= self.clean_position {
-            return;
-        }
-
-        let term_length = i64::from(self.term_length.unsigned_abs() as i32);
-        let index = Position::from_raw(self.clean_position).index(self.position_bits_to_shift);
-        let clean_offset = Position::from_raw(self.clean_position)
-            .term_offset(self.position_bits_to_shift)
-            .unsigned_abs() as usize;
-
-        let bytes_left_in_term = term_length as usize - clean_offset;
-        let bytes_to_clean = (position - self.clean_position) as usize;
-        let length = bytes_to_clean.min(bytes_left_in_term);
-
-        let Some(term) = self.log.term(index) else {
-            return;
-        };
-
-        let body = length.saturating_sub(std::mem::size_of::<i64>());
-        if term
-            .zero(clean_offset + std::mem::size_of::<i64>(), body)
-            .is_none()
-        {
-            return;
-        }
-
-        if term.store_i64_release(clean_offset, 0).is_none() {
-            return;
-        }
-
-        self.clean_position += length as i64;
     }
 
     /// Send a status message if one is due
@@ -1810,10 +1761,7 @@ impl PublicationImage {
                 TetherState::Resting => {
                     if now_ns > position.time_of_last_update_ns + self.untethered_resting_timeout_ns
                     {
-                        let join_position = self
-                            .subscribers
-                            .min_active_position(counters, regions)
-                            .unwrap_or(0);
+                        let join_position = self.join_position(counters, regions);
 
                         let _ = counters.set_value(regions, position.counter_id, join_position);
                         let _ = self.subscribers.set_state(
@@ -1978,6 +1926,123 @@ impl crate::subscribable::SubscribableHooks for NoHooks {
     fn position_added(&mut self, _position: &TetherablePosition) {}
 
     fn position_removed(&mut self, _position: &TetherablePosition, _working_before: usize) {}
+}
+
+/// The conductor's half of the image cleaning: the terms the slowest reader has
+/// finished with, zeroed on the conductor's pass.
+///
+/// The reference cleans on the **conductor**
+/// (`aeron_driver_conductor.c:3392` calls `aeron_publication_image_track_rebuild`,
+/// which cleans at `aeron_publication_image.c:551`); the image's slowest-reader
+/// position is computed on the **receiver**, which owns the subscriber set, and
+/// is handed over through an [`AtomicI64`]. The conductor maps the image's log
+/// buffer a second time ([`LogFile::open`], the "second view" that call is for),
+/// so the `memset` lands on the conductor's thread and the receiver's pass
+/// never pays it.
+///
+/// Without the cleaning a reused term still holds the frames it held a full
+/// buffer ago, and `insert_packet`'s "write only into an empty slot" rule —
+/// the same one the reference's term rebuilder applies
+/// (`aeron_term_rebuilder.h:30`) — refuses to replace them. The reader then
+/// walks the *old* frames and returns messages from three terms back, with
+/// nothing raised and no counter moved.
+///
+/// The order is the reference's and it is the publish protocol: everything past
+/// the first eight bytes is zeroed first, and the frame-length word goes to
+/// zero last with a **release** — a reader that sees a zero length stops, and
+/// one that already saw the old length finds the bytes it describes still
+/// untouched.
+pub struct ImageCleaner {
+    /// The image the cleaner belongs to, so the record can find it again.
+    pub registration_id: i64,
+    /// A second mapping of the image's log buffer; the pages are the
+    /// receiver's, this is another address for them.
+    log: LogFile,
+    term_length: i32,
+    position_bits_to_shift: u32,
+    /// Where the slowest active reader is, written by the receiver's
+    /// [`PublicationImage::track_rebuild`]. It never falls (every reader
+    /// enters at [`PublicationImage::join_position`] or later), so a value
+    /// read a moment late is a lower bound and the conductor cleans less.
+    min_position: Arc<AtomicI64>,
+    /// How far the terms have been zeroed behind the readers
+    /// (`aeron_publication_image_clean_buffer_to`, `:430-451`).
+    clean_position: i64,
+}
+
+impl ImageCleaner {
+    /// A cleaner over a second mapping of an image's log buffer.
+    #[must_use]
+    pub fn new(
+        registration_id: i64,
+        log: LogFile,
+        term_length: i32,
+        position_bits_to_shift: u32,
+        min_position: Arc<AtomicI64>,
+        initial_position: i64,
+    ) -> Self {
+        Self {
+            registration_id,
+            log,
+            term_length,
+            position_bits_to_shift,
+            min_position,
+            clean_position: initial_position,
+        }
+    }
+
+    /// Clean towards `min_sub_pos - term_length`, the reference's target
+    /// (`:551`). Answers whether anything was zeroed.
+    ///
+    /// **The target, not a fixed step.** The stream's byte rate moves with the
+    /// rate and the message length (1024 B at 700K is ~762 MB/s on the
+    /// ingress), and a budget below what the stream advances between two
+    /// passes lets the frontier fall behind without bound. Falling behind is
+    /// not just late, it is **unsafe**: the log has three term partitions in
+    /// cyclic use, so the cell for position `p` is also the cell for
+    /// `p - 3 * term_length`, and a frontier about two terms behind the reader
+    /// zeroes cells whose current-lap frames are live. That is the 2026-11-30
+    /// 700K zero-checksum report.
+    pub fn clean(&mut self) -> bool {
+        let min = self.min_position.load(Ordering::Acquire);
+        let target = min - i64::from(self.term_length.unsigned_abs() as i32);
+        self.clean_to(target)
+    }
+
+    fn clean_to(&mut self, position: i64) -> bool {
+        if position <= self.clean_position {
+            return false;
+        }
+
+        let term_length = i64::from(self.term_length.unsigned_abs() as i32);
+        let index = Position::from_raw(self.clean_position).index(self.position_bits_to_shift);
+        let clean_offset = Position::from_raw(self.clean_position)
+            .term_offset(self.position_bits_to_shift)
+            .unsigned_abs() as usize;
+
+        let bytes_left_in_term = term_length as usize - clean_offset;
+        let bytes_to_clean = (position - self.clean_position) as usize;
+        let length = bytes_to_clean.min(bytes_left_in_term);
+
+        let Some(term) = self.log.term(index) else {
+            return false;
+        };
+
+        let body = length.saturating_sub(std::mem::size_of::<i64>());
+        if term
+            .zero(clean_offset + std::mem::size_of::<i64>(), body)
+            .is_none()
+        {
+            return false;
+        }
+
+        if term.store_i64_release(clean_offset, 0).is_none() {
+            return false;
+        }
+
+        self.clean_position += length as i64;
+        true
+    }
 }
 
 /// `aeron_publication_image_validate_packet` (`:650-743`), minus the
@@ -2937,37 +3002,67 @@ mod tests {
     /// 16 KiB step and must be zeroed by the pass that is told the reader is
     /// 32 KiB out.
     #[test]
-    fn one_clean_pass_reaches_everything_the_reader_has_finished() {
+    fn one_clean_pass_reaches_the_target_and_stops_there() {
         let mut fixture = Fixture::new();
         let _reader = add_reader(&mut fixture);
         let regions = fixture.holder.open();
         let system = System::new(&fixture.counters, &regions);
+        let source = "127.0.0.1:5555".parse().expect("an address");
 
-        let offset = 20 * 1024_i32;
-        let bytes = packet(INITIAL_TERM_ID, offset, b"a frame past the old step");
+        // One frame inside the target (20 KiB) and one past it (30 KiB). Both
+        // sit inside the image's half-term over-run window, so both are
+        // accepted.
+        let inside = 20 * 1024_i32;
+        let beyond = 30 * 1024_i32;
+        for (offset, payload) in [
+            (inside, &b"a frame the reader is done with"[..]),
+            (beyond, &b"a frame the reader still needs"[..]),
+        ] {
+            let bytes = packet(INITIAL_TERM_ID, offset, payload);
+            assert!(
+                fixture.image.insert_packet(
+                    INITIAL_TERM_ID,
+                    offset,
+                    &bytes,
+                    source,
+                    DestinationId::FIRST,
+                    &system,
+                    &fixture.counters,
+                    &regions,
+                    1_000,
+                ) > 0
+            );
+        }
 
-        assert!(
-            fixture.image.insert_packet(
-                INITIAL_TERM_ID,
-                offset,
-                &bytes,
-                "127.0.0.1:5555".parse().expect("an address"),
-                DestinationId::FIRST,
-                &system,
-                &fixture.counters,
-                &regions,
-                1_000,
-            ) > 0
-        );
+        // The cleaner is the conductor's half: a second view of the same log
+        // buffer, and the slowest-reader position the receiver would publish.
+        // The target is one term behind that position, so a reader 24 KiB into
+        // the term is the one whose finished 24 KiB the pass may zero.
+        let path = fixture.image.log.path().to_owned();
+        let second = LogFile::open(&path, TERM_LENGTH, 4096).expect("a second view");
+        let min_position = Arc::new(AtomicI64::new(
+            i64::from(24 * 1024) + i64::from(TERM_LENGTH),
+        ));
+        let bits = deepmsg_core::logbuffer::position::bits_to_shift(TERM_LENGTH)
+            .expect("a term length with a shift");
+        let mut cleaner = ImageCleaner::new(7, second, TERM_LENGTH, bits, min_position, 0);
 
-        fixture.image.clean_target = fixture.image.clean_position + 32 * 1024;
-        fixture.image.clean_buffer_ahead();
+        assert!(cleaner.clean(), "the target moved, so the pass did work");
 
         let term = fixture.image.log.term(0).expect("a term");
         assert_eq!(
             Some(0),
-            Frame::new(&term, usize::try_from(offset).expect("small")).frame_length(),
-            "a frame past the old 16 KiB step is zeroed in the same pass"
+            Frame::new(&term, usize::try_from(inside).expect("small")).frame_length(),
+            "a frame inside the target is zeroed"
+        );
+        assert_ne!(
+            Some(0),
+            Frame::new(&term, usize::try_from(beyond).expect("small")).frame_length(),
+            "a frame past the target is left alone"
+        );
+        assert!(
+            !cleaner.clean(),
+            "a second pass with nothing owed does nothing"
         );
     }
 
@@ -3171,6 +3266,64 @@ mod tests {
                 .find_by_counter(untethered)
                 .expect("still attached")
                 .state
+        );
+    }
+
+    /// `aeron_publication_image_on_time_event`'s RESTING arm
+    /// (`aeron_publication_image.c:1258-1262`) seeds the woken reader at
+    /// `aeron_publication_image_join_position`, not at zero: a reader that
+    /// comes back to an image with no other active reader starts where the
+    /// image is (`rcv-pos`). The image's slowest-reader position — the value
+    /// the conductor's cleaning reads — must never fall to the stream's start,
+    /// which is exactly where the terms have already been zeroed.
+    #[test]
+    fn a_resting_reader_wakes_at_the_image_position() {
+        let mut fixture = Fixture::new();
+        let regions = fixture.holder.open();
+
+        // The image has received up to 4096, and its only reader is resting
+        // with its own counter at 0.
+        let counter_id = fixture
+            .counters
+            .allocate(&regions, 4, &[], b"sub-pos", 1)
+            .expect("a counter");
+        let _ = fixture.counters.set_value(&regions, counter_id, 0);
+        let _ = fixture
+            .counters
+            .set_value(&regions, fixture.image.counters.rcv_pos, 4096);
+
+        fixture.image.add_subscriber(TetherablePosition {
+            counter_id,
+            subscription_registration_id: 9,
+            time_of_last_update_ns: 0,
+            state: TetherState::Active,
+            is_tether: false,
+            is_rejoin: true,
+        });
+        let _ = fixture
+            .image
+            .subscribers
+            .set_state(counter_id, TetherState::Resting, 0);
+
+        let events = fixture.image.check_untethered_subscriptions(
+            &mut fixture.counters,
+            &regions,
+            fixture.image.untethered_resting_timeout_ns + 1,
+        );
+
+        assert_eq!(
+            vec![UntetheredEvent::Available {
+                subscription_registration_id: 9,
+                counter_id,
+                join_position: 4096,
+            }],
+            events,
+            "a woken reader joins where the image is, not at the stream's start"
+        );
+        assert_eq!(
+            Some(4096),
+            fixture.counters.value(&regions, counter_id),
+            "the counter is seeded at the join position"
         );
     }
 

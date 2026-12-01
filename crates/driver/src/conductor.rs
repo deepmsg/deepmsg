@@ -1163,7 +1163,13 @@ impl Conductor {
             + self.poll_publications()
             + self.update_publication_limits()
             + self.network_publication_limits()
-            + self.poll_receiver(now_ns);
+            + self.poll_receiver(now_ns)
+            // The reference's `track_rebuild` tier: the images' terms are
+            // zeroed behind their slowest readers here, on the conductor,
+            // every pass (`aeron_driver_conductor.c:3390-3394`). The position
+            // is the receiver's (`PublicationImage::track_rebuild` writes it);
+            // the `memset` is not.
+            + self.images.clean();
         // What the pass noticed and could not record while it held the file:
         // the errors behind the `ON_ERROR`s it sent, the command adapter's own
         // faults, the storage warnings, and the broadcasts the ring refused.

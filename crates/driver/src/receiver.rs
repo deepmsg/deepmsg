@@ -2160,12 +2160,6 @@ impl ReceiverThread {
         let mut work = 0;
 
         for image in images.iter_mut() {
-            // Every pass, whatever else this image has to say: the reference
-            // zeroes a whole message window behind the slowest reader in one
-            // call, and this pays the same bytes off a pass at a time — see
-            // [`PublicationImage::clean_buffer_ahead`].
-            image.clean_buffer_ahead();
-
             let Some((_, endpoint)) = endpoints
                 .iter_mut()
                 .find(|(id, _)| *id == image.endpoint_id)
