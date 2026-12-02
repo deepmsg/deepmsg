@@ -5,54 +5,9 @@ A from-scratch Rust implementation of the
 driver, archive and cluster — built for low-latency trading workloads and
 byte-level compatibility with Aeron **1.54.2**.
 
-## Where it is
-
-- **The client and the media driver are complete, in Rust** (P0 and P1). The
-  client runs against the reference C `aeronmd` 1.54.2 for real — CnC
-  negotiation, liveness, payloads over `aeron:ipc` — and `deepmsg-driver` is a
-  media driver: it writes the CnC file byte for byte as a real one is written,
-  runs the conductor's duty cycle, and speaks UDP both ways (SETUP, DATA,
-  heartbeats, loss detection and retransmission, `max` flow control, fan-out,
-  response channels, spies). The acceptance is two-sided and runs against the
-  reference in both directions, in the interop suite.
-  What is left is the reference's own system-test suite: `.github/workflows/interop.yml`
-  runs its 72 classes against this driver, on demand rather than on every pull
-  request, and is **expected to be red** — a red run there is a list of known
-  gaps, class by class, not a broken build, and it is the work queue rather than
-  a summary. `docs/compat.md` lists every divergence with the test that pins it.
-  A kernel-bypass media is available for DPDK-capable ports in the same binary,
-  behind `--features dpdk` (ADR-0006), and is measured against the kernel path in
-  `docs/benchmarks.md`.
-- **The load test rig is complete, in Rust** (`crates/bench`). `loadtest-rig` is
-  a port of the reference harness's `LoadTestRig` semantics — the same rate
-  control, the same pipeline, the same `expected == sent == received` verdict,
-  the same interval-log result files — and `echo-node` is the far end of the
-  same measurement. Both run under `bench/`, the batches that measure this build
-  against the reference's own benchmark repository (`bench/README.md` lists
-  them).
-- **The archive is complete** (P2), and "complete" is a measurement rather than a
-  claim: everything the reference's archive does — recording, replay,
-  replication, the catalog, segments, the client's command set, and a persistent
-  subscription built on it — is implemented, and the two are **swappable for one
-  another**. The reference's own C suite run against this build passes **306 of
-  306**; this build's archive client against the reference's Java archive passes
-  **341 interop tests**; and the on-disk formats are pinned by goldens the
-  reference itself wrote, read back by this build and by the reference's own
-  `ArchiveTool`. `docs/roadmap.md` records the six ways the swap is judged
-  (LA-0…LA-5) and where the two that are not finished stand.
-- **The cluster is implemented** (P3), in five crates under `crates/cluster/`
-  (`crates/cluster/README.md` is the map): the consensus module with its
-  election state machine, the recording log, snapshots and `ClusterBackup`; the
-  service container and the `ClusteredService` API; the client's `AsyncConnect`
-  and egress poller; and the operator's tool. Interop is its evidence the way it
-  is everywhere else here, and it includes **mixed clusters** — members of both
-  implementations in one cluster, judged by what a client sees and by each
-  member's own counters. The reference's own cluster system tests are a Java
-  dependency-injection harness rather than a black box, so they are not a gate;
-  every case they express is enumerated in
-  `crates/cluster/tests/reference-cases-*.tsv`, with what this build does about
-  each. Premium features (Cluster Standby and friends) are out of scope, and the
-  seams they need are preserved.
+The implementation status and the byte-level compatibility ledger are in
+[`docs/compat.md`](docs/compat.md) and [`docs/roadmap.md`](docs/roadmap.md);
+the benchmark headline is in [Where it stands](#where-it-stands) below.
 
 ## Where it stands
 
@@ -196,6 +151,16 @@ baseline, not the absolute number.
 
     cargo build --workspace
     cargo test --workspace
+
+### DPDK media
+
+The kernel-bypass media is an optional driver feature:
+
+    cargo build --release -p deepmsg-driver --features dpdk
+
+Its build prerequisites, configuration (`AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_MEDIA=dpdk`
+and the `deepmsg.dpdk.*` settings) and a runnable example are in
+[`crates/dpdk/README.md`](crates/dpdk/README.md) (ADR-0006).
 
 Interop tests need the reference C driver from the Aeron 1.54.2 checkout
 (`docs/reference.md` documents the expected sibling-directory layout):
