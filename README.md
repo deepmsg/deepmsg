@@ -140,8 +140,9 @@ reading; the session's gate is the baseline, not the absolute number.
 
 ## Layout
 
-    bench/       the run batches that measure this build against the
-                 reference's benchmark harness (see bench/README.md)
+    bench/       the run batches — client, archive, cluster and DPDK arms —
+                 that measure this build against the reference's benchmark
+                 harness (see bench/README.md)
     crates/
       core/      protocol-agnostic foundation: buffers, lock-free structures,
                  log-buffer framing, counters, URI, versioning
@@ -162,15 +163,21 @@ reading; the session's gate is the baseline, not the absolute number.
                  layouts that are observable), consensus (the module, election,
                  recording log, backups), service (the container and the
                  ClusteredService API), client, and the operator's tool
-      dpdk/      the kernel-bypass media for DPDK-capable ports, empty unless
-                 the `dpdk` feature is on (ADR-0006)
+      dpdk/      the kernel-bypass media for DPDK-capable ports; it compiles
+                 to nothing unless the `dpdk` feature is on (ADR-0006)
       tools/     cnc-dump, errlog-dump, reclog-dump, deepmsg-stat,
-                 deepmsg-counters-exporter, deepmsg-errorlog-exporter, and the
-                 archive shim the reference's archive suite is pointed at
-                 (docs/reference.md)
-      bench/     the rig, the echo node, the micro-benchmarks and the latency
-                 harness
-    examples/    ping/pong, pub/sub, record/replay
+                 deepmsg-counters-exporter, deepmsg-errorlog-exporter,
+                 gen-sbe-codecs, and the archive shim the reference's archive
+                 suite is pointed at (docs/reference.md)
+      bench/     loadtest-rig, echo-node, archive-node; the micro, latency
+                 and logging benchmarks
+    deploy/      the observability deployment: the OpenTelemetry agent, the
+                 exporters' units, Grafana dashboards and alerts, and the
+                 end-to-end harness (`deploy/observability/README.md`)
+    examples/    ping/pong, pub/sub, record/replay (skeletons)
+    fuzz/        the libFuzzer workspace: 13 targets over the channel URI,
+                 log buffer, CnC, UDP and DPDK frame, SBE codec, catalog and
+                 segment, and cluster-state surfaces (`fuzz/README.md`)
     tests/       integration tests + interop suite (feature "interop");
                  the C and Java those tests run are in the fork
                  `deepmsg/aeron`, branch `deepmsg-tests` (docs/reference.md)
