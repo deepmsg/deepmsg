@@ -2,8 +2,10 @@
 
 A from-scratch Rust implementation of the
 [Aeron](https://github.com/aeron-io/aeron) messaging system — client, media
-driver, archive and cluster — built for low-latency trading workloads and
-byte-level compatibility with Aeron **1.54.2**.
+driver (IPC, UDP and optional DPDK), archive and cluster — built for
+low-latency trading workloads and byte-level compatibility with Aeron
+**1.54.2**, including mixed Rust/Java cluster membership and rolling node
+replacement.
 
 The implementation status and the byte-level compatibility ledger are in
 [`docs/compat.md`](docs/compat.md) and [`docs/roadmap.md`](docs/roadmap.md);
@@ -18,13 +20,17 @@ on an 8-core Intel i7-9700K running Ubuntu 24.04 with gcc 13.3.0.
 `bench/README.md` lists them and says which layer each one can attribute. The
 two tables below come from `upstream-c-drivers/` and `rust-vs-java/`; both are
 read as `E[X | X < p99]`, two rounds with the order reversed, against a floor
-measured in the same session. The record — the command that produced each
-table, the harness revision, the digest of every binary, the core placement — is
-in `docs/benchmarks.md`, which is the file to quote from; the numbers here are
-the headline and nothing else.
+measured in the same session. A tier is written `rate:bytes`: a target in
+messages per second, then the payload in bytes. The record — the command that
+produced each table, the harness revision, the digest of every binary, the
+core placement — is in `docs/benchmarks.md`, which is the file to quote from;
+the numbers here are the headline and nothing else.
 
-The media driver, one layer swapped. This batch is also the evidence behind the
-three C driver changes sent upstream —
+The media driver, one layer swapped. Both sides of this batch are the
+reference's — the C driver with and without the changes, with the Java driver
+as the control — so it has no row for this build; the whole-stack table
+follows. This batch is also the evidence behind the three C driver changes
+sent upstream —
 [aeron-io/aeron#2188](https://github.com/aeron-io/aeron/pull/2188), with the
 discussion in [issue #2187](https://github.com/aeron-io/aeron/issues/2187):
 
@@ -54,7 +60,8 @@ floor, which is to say it can be argued either way; at 101K:1344 the two rounds
 disagree in sign, so nothing is read there. This batch swaps whole stacks and
 cannot say which layer a difference came from. One quantity in it is a known
 unknown and is named as such in `docs/benchmarks.md`: the Java side is the
-harness's own Aeron 1.53.3, while this build targets 1.53.2.
+harness's own Aeron 1.53.3, while the build measured in this batch targeted
+1.53.2.
 
 A second machine identity: four Alibaba Cloud (`ecs.c7.8xlarge`) hosts (Xeon
 8369B, 16 cores, 64 GiB, Ubuntu 24.04.5) on one VPC, with the two ends of a cell
@@ -75,7 +82,12 @@ elsewhere in `docs/benchmarks.md`.
 
 ### Cluster and media results
 
-The 1.54.2 cluster and media results are in the
+These are a later line than the tables above: Aeron 1.54.2 on four
+`ecs.c9i.8xlarge` Spot machines, read as a clean ceiling rather than as a
+paired ratio. Three machines are cluster members and the fourth runs the
+reference's Java load harness; each member archives to a data disk, and every
+arm replaces the members' implementation while the client stays the same. The
+full matrices are in the
 [`deepmsg/benchmarks`](https://github.com/deepmsg/benchmarks/tree/deepmsg/bench)
 repository: the [60 s UDP four-arm matrix](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/UDP-4ARM.md),
 the [60 s DPDK two-arm matrix](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/DPDK.md)
@@ -92,7 +104,14 @@ the stream with `warnings=0` and p50 stays in the RTT class:
 | DPDK C++ | 4M | 1.2M | 400K |
 | DPDK Rust | 4M | 1.2M | 400K |
 
-C++ patch is the raw `recvfrom`/`sendto` fork, not upstream. The soak booked
+The Java arm's 501K at 32 B is a measured ceiling, not an untested tier: the
+1000K probe booked whole but sat at a 2.65–2.70 ms repair plateau, and at
+288 B the 700K probe books at ~1 s, which sets 600K. The batch does not
+attribute either plateau to a layer, so the two payloads' ceilings are not a
+throughput curve in payload size. `C++ main` and `C++ patch` are `deepmsg-cpp`,
+the sibling C++ implementation of the archive and cluster on the reference's C
+client and driver; `patch` is that build against our fork of the C driver, one
+datagram in or out straight to the kernel, not upstream. The soak booked
 1.08B messages at p50 102.079 µs and p99 175.871 µs with zero NAKs,
 retransmits and back-pressure. These are a single-boot `ecs.c9i.8xlarge` Spot
 reading; the session's gate is the baseline, not the absolute number.
@@ -105,11 +124,11 @@ reading; the session's gate is the baseline, not the absolute number.
    implementation (ADR-0001).
 2. **Pure Rust by default, no async runtime.** Threads with idle strategies,
    mirroring the reference agent model; hot paths stay allocation-free
-   (ADR-0003). FFI is not a red line: the operating system's own interfaces are
-   reachable no other way, so `libc` carries the memory-mapping seam today and
-   the batching syscalls later, and a kernel-bypass transport would be FFI
-   throughout. Each use is an exception that names what it buys — never the
-   default, and never a substitute for a Rust implementation that would do.
+   (ADR-0003). FFI is not a red line: the operating system's and the NIC's own
+   interfaces are reachable no other way, so `libc` carries the memory-mapping
+   and batching-syscall seams, and `deepmsg-dpdk` wraps the DPDK PMD boundary.
+   Each use is an exception that names what it buys — never the default, and
+   never a substitute for a Rust implementation that would do.
 3. **Unsafe has an address.** Raw memory and syscall access lives only in
    ADR-0002's six named zones — `deepmsg-core::pal`, `deepmsg-core::buffer`,
    `deepmsg-cnc`, the driver's syscall shim, the archive shim, and
@@ -172,10 +191,14 @@ Its build prerequisites, configuration (`AERON_UDP_CHANNEL_TRANSPORT_BINDINGS_ME
 and the `deepmsg.dpdk.*` settings) and a runnable example are in
 [`crates/dpdk/README.md`](crates/dpdk/README.md) (ADR-0006).
 
+### Interop suite
+
 Interop tests need the reference C driver from the Aeron 1.54.2 checkout
 (`docs/reference.md` documents the expected sibling-directory layout):
 
     cargo test -p deepmsg-tests --features interop
+
+### Benchmarks
 
 Benchmarks are snapshots rather than gates. `docs/benchmarks.md` holds the
 numbers, the machine they were taken on, and what they do not say; `bench/`
