@@ -78,7 +78,9 @@ above and are not read against them bit for bit.
 The cluster row's nodes are all the reference's — driver, archive, consensus
 module and service — so that row says nothing about this build's consensus
 module or container; those are measured by `bench/cluster-arms` and read
-elsewhere in `docs/benchmarks.md`.
+elsewhere in `docs/benchmarks.md`. The 1.54.2 matrix below replaces the
+member's archive and consensus module, and in the DPDK and Rust arms the media
+driver as well; it is the full-stack cluster reading.
 
 ### Cluster and media results
 
@@ -108,11 +110,12 @@ The Java arm's 501K at 32 B is a measured ceiling, not an untested tier: the
 1000K probe booked whole but sat at a 2.65–2.70 ms repair plateau, and at
 288 B the 700K probe books at ~1 s, which sets 600K. The batch does not
 attribute either plateau to a layer, so the two payloads' ceilings are not a
-throughput curve in payload size. `C++ main` and `C++ patch` are `deepmsg-cpp`,
-the sibling C++ implementation of the archive and cluster on the reference's C
-client and driver; `patch` is that build against our fork of the C driver, one
-datagram in or out straight to the kernel, not upstream. The soak booked
-1.08B messages at p50 102.079 µs and p99 175.871 µs with zero NAKs,
+throughput curve in payload size. `C++ main` and `C++ patch` are
+[`deepmsg-cpp`](https://github.com/deepmsg/deepmsg-cpp), the sibling C++
+implementation of the archive and cluster on the reference's C client and
+driver; `patch` is that build against our fork of the C driver, one datagram in
+or out straight to the kernel, not upstream. The 30 minute soak ran `600K:288`
+and booked 1.08B messages at p50 102.079 µs and p99 175.871 µs with zero NAKs,
 retransmits and back-pressure. These are a single-boot `ecs.c9i.8xlarge` Spot
 reading; the session's gate is the baseline, not the absolute number.
 
