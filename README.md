@@ -118,6 +118,20 @@ module and service — so that row says nothing about this build's consensus
 module or container; those are measured by `bench/cluster-arms` and read
 elsewhere in `docs/benchmarks.md`.
 
+### Cluster and media results
+
+The 1.54.2 cluster and media results are in the
+[`deepmsg/benchmarks`](https://github.com/deepmsg/benchmarks/tree/deepmsg/bench)
+repository: the [60 s UDP four-arm matrix](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/UDP-4ARM.md),
+the [60 s DPDK two-arm matrix](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/DPDK.md)
+and the [30 minute cpp DPDK soak](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/SOAK.md).
+The 60 s clean ceilings are Java 501K/600K/150K, Rust 2.8M/850K/200K and
+C++ 2.8M–3.0M/700K/200K msg/s at 32/288/1024 B; the DPDK pair reaches
+4M/1.2M/400K. The soak booked 1.08B messages at p50 102.079 µs and p99
+175.871 µs with zero NAKs, retransmits and back-pressure. These are a
+single-boot `ecs.c9i.8xlarge` Spot reading; the session's gate is the
+baseline, not the absolute number.
+
 ## Principles
 
 1. **Compatibility is proven, not asserted.** The CnC file, the wire protocol
