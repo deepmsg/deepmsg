@@ -674,6 +674,24 @@ impl ReferenceDriver {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+
+    /// Kill it without the `SIGTERM` handshake: the shape of a failover,
+    /// where the leader's processes are killed rather than asked to stop.
+    ///
+    /// `SIGTERM` would let the archiving driver close its archive and its
+    /// publications; a failover case needs them to vanish, which is what a
+    /// dead leader looks like to the members that were reading its log.
+    pub fn kill(&mut self) -> Result<ExitStatus, DriverError> {
+        if self.stopped {
+            return self.child.wait().map_err(DriverError::Signal);
+        }
+
+        let _ = self.child.kill();
+        let status = self.child.wait().map_err(DriverError::Signal)?;
+        self.stopped = true;
+
+        Ok(status)
+    }
 }
 
 impl Drop for ReferenceDriver {

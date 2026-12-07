@@ -81,6 +81,10 @@ name = "cluster_three_nodes"
 path = "integration/cluster_three_nodes.rs"
 
 [[test]]
+name = "cluster_leader_kill"
+path = "integration/cluster_leader_kill.rs"
+
+[[test]]
 name = "cluster_blackout_client"
 path = "integration/cluster_blackout_client.rs"
 
