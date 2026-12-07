@@ -1047,6 +1047,28 @@ impl Node {
         }
     }
 
+    /// Kill this member's driver outright: the production failover's shape,
+    /// where the leader's processes are killed rather than asked to stop.
+    ///
+    /// The module is **not** given a turn to close — its thread is detached
+    /// and left to see the driver go. An orderly [`Self::stop`] would let the
+    /// leader close its log publication and its archive recording, and the
+    /// survivors would then be electing after an end of stream rather than
+    /// after a leader that simply vanished; the difference is the one the
+    /// failover measurement is about.
+    ///
+    /// The member counts as stopped from here: its thread is no longer ours to
+    /// join, and [`Self::is_stopped`] answers for the case's teardown.
+    pub fn kill(&mut self) {
+        if let Some(mut driver) = self.driver.take() {
+            let _ = driver.kill();
+        }
+
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.thread.take();
+        self.finished.store(true, Ordering::Relaxed);
+    }
+
     /// Re-settle the module's three channel arguments from `ports`.
     ///
     /// The channels are the one part of a launch this harness lets a test

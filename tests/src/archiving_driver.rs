@@ -249,6 +249,11 @@ impl OwnArchivingMediaDriver {
         self.driver.stop()
     }
 
+    /// Kill it and wait for it — the abrupt end a failover case needs.
+    pub fn kill(&mut self) -> Result<ExitStatus, DriverError> {
+        self.driver.kill()
+    }
+
     /// The last `lines` lines this process wrote.
     ///
     /// Both halves write here, so it is one place to look whichever of them

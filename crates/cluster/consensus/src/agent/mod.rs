@@ -3663,18 +3663,23 @@ impl ElectionHost for ConsensusModuleAgent {
         self.log_adapter.disconnect(i64::MAX);
 
         // `logAdapter.disconnect(errorHandler, maxLogPosition)`
-        // (`LogAdapter.java:70-74`): the image's subscription is closed **and
-        // its local sockets are waited for**. The wait is what a re-election
-        // depends on — the live log destination binds this member's fixed log
-        // port, and the next term adds it again; without the wait the driver
-        // still holds the old socket and answers `Address already in use`
-        // (98) on every attempt, which leaves the follower looping
-        // `FOLLOWER_LOG_INIT -> INIT`.
+        // (`LogAdapter.java:70-74`): the image's subscription is closed. The
+        // **wait** for its local sockets is deliberately not here — see the
+        // note on `await_local_sockets_closed` below: the archive's recording
+        // subscription shares this receive endpoint (it records the very same
+        // channel), so the endpoint cannot be released until the archive side
+        // has let go, which is what `try_stop_log_recording` and
+        // `await_log_recording_stopped` do first. The reference has the same
+        // order (`ConsensusModuleAgent.java:1380-1423`: the subscription is
+        // closed at `:1380`, and `awaitLocalSocketsClosed` runs only at
+        // `:1420-1423`, after `tryStopLogRecording` and the recording's stop
+        // position have been observed).
+        let mut log_subscription_registration_id = NULL_VALUE;
         if self.live_log_subscription_id != NULL_VALUE {
             let registration_id = self.live_log_subscription_id;
             self.live_log_subscription_id = NULL_VALUE;
             self.remove_log_subscription(registration_id)?;
-            self.await_local_sockets_closed(registration_id)?;
+            log_subscription_registration_id = registration_id;
         }
 
         // `logPublisher.disconnect(countedErrorHandler)` (`:1381`), beside the
@@ -3711,9 +3716,25 @@ impl ElectionHost for ConsensusModuleAgent {
         // (`records/P3-6c.md` §22.3).
         let had_recording = self.log_recording_id != NULL_VALUE;
         let believed_append_position = self.believed_append_position();
+        // The RecordingPos counter this member found its log through, taken
+        // before `try_stop_log_recording` gives the handle up: the reference
+        // waits for exactly this counter to be released before it waits for
+        // the local sockets (`ConsensusModuleAgent.java:1399-1417`).
+        let recording_position = self.append_position;
         self.try_stop_log_recording();
 
         if had_recording {
+            // The reference's first barrier is `getLastAppendedPosition`
+            // (`:1388`, `:3372-3385`): it loops on `archive.getStopPosition`
+            // until the archive answers a stop position, which it does only
+            // once the recording session is closed. That call is the blocking
+            // `getStopPosition` this build tried and reverted, so the
+            // equivalent observation is made here instead — the RecordingPos
+            // counter is freed exactly when the recording ends — and it is
+            // made **before** the recovery plan, so the descriptor carries the
+            // stop position rather than `NULL_POSITION`.
+            self.await_log_recording_stopped(recording_position)?;
+
             self.recovery_plan = create_recovery_plan(
                 &self.recording_log,
                 &mut self.archive,
@@ -3789,6 +3810,19 @@ impl ElectionHost for ConsensusModuleAgent {
         }
 
         self.restore_uncommitted_entries(log_position);
+
+        // `awaitLocalSocketsClosed(logSubscriptionRegistrationId)`
+        // (`ConsensusModuleAgent.java:1420-1423`): **last**, after the archive
+        // side has let the shared receive endpoint go. Waiting here first (as
+        // this build used to) meant waiting on an endpoint the archive's own
+        // recording subscription was still holding, so the wait could only end
+        // when the archive's `auto_stop` happened to fire — and when it did
+        // not, the wait burned its whole 30 s bound and the election's first
+        // tick never reached CANVASS. Measured 2026-12-07: 31.5 s from kill to
+        // new leader, with `prepare after log subscription closed ms=30000`.
+        if log_subscription_registration_id != NULL_VALUE {
+            self.await_local_sockets_closed(log_subscription_registration_id)?;
+        }
 
         Ok(self.last_append_position)
     }
@@ -5050,6 +5084,57 @@ impl IngressHandler for AgentIngressHandler<'_> {
 }
 
 impl ConsensusModuleAgent {
+    /// `getLastAppendedPosition`'s observation (`ConsensusModuleAgent.java:1399-1417`),
+    /// without the blocking `getStopPosition` call.
+    ///
+    /// The reference waits for one of two things, whichever counter it holds:
+    /// the `ReadableCounter` its log was found through to stop being
+    /// `RECORD_ALLOCATED` with that registration, or — with no counter handle —
+    /// `RecordingPos.findCounterIdByRecording` to answer `NULL_COUNTER_ID`.
+    /// Both mean the archive has closed the recording session and given its
+    /// subscription back; that subscription shares this member's log receive
+    /// endpoint, so this is the event that lets
+    /// [`ElectionHost::await_local_sockets_closed`] succeed.
+    ///
+    /// **Bounded**, where the reference spins without a bound: an archive that
+    /// never answers must be a named failure in a log rather than a cluster
+    /// that never elects. The bound is the socket wait's own
+    /// ([`LOCAL_SOCKETS_CLOSED_TIMEOUT`]); when it expires the caller carries
+    /// on and the socket wait reports what it sees.
+    fn await_log_recording_stopped(
+        &mut self,
+        recording_position: Option<AppendPosition>,
+    ) -> Result<(), ClusterError> {
+        let deadline = std::time::Instant::now() + LOCAL_SOCKETS_CLOSED_TIMEOUT;
+
+        loop {
+            let gone = match self.client.counters_reader() {
+                // No counters region is no observation, not a refusal: the
+                // socket wait is the one that has to be satisfied.
+                None => true,
+                Some(counters) => match recording_position {
+                    Some(position) => !counters.is_active(
+                        position.counter_id,
+                        ARCHIVE_RECORDING_POSITION_TYPE_ID,
+                        position.registration_id,
+                    ),
+                    None => find_counter_id_by_recording(
+                        &counters,
+                        self.log_recording_id,
+                        self.archive.archive_id(),
+                    )
+                    .is_none(),
+                },
+            };
+
+            if gone || std::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+
+            self.idle()?;
+        }
+    }
+
     /// Close the replication session, if there is one
     /// (`RecordingReplication.close`, `:154-171`, which asks the archive to
     /// stop it).
