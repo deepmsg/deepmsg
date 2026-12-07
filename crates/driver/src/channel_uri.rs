@@ -314,14 +314,34 @@ impl<'a> ChannelUri<'a> {
 
     /// The value of `key`, or `None` if it is not there.
     ///
-    /// The **first** match wins and a repeat is not an error — the same rule as
-    /// `aeron_uri_find_param_value` (`aeron-client/src/main/c/uri/aeron_uri.c:343-358`),
-    /// which scans forward and returns on the first hit.
+    /// The reference has **two** rules, and which one applies depends on the
+    /// key. The dedicated UDP parameters — `endpoint`, `interface`, `ttl`,
+    /// `control`, `control-mode` and `tags` — are written straight into their
+    /// fields as the scanner meets them (`aeron_udp_uri_params_func`,
+    /// `aeron-client/src/main/c/uri/aeron_uri.c:150-185`), so a repeat
+    /// **overwrites** and the **last** value is the one that counts. The
+    /// cluster's log publication depends on it: it appends `|control=<own>:0`
+    /// to a channel that already carries `control=<own>:<log port>` so the
+    /// driver gives the placeholder publication a wildcard port instead of the
+    /// member's log endpoint. Every other key is an additional parameter, read
+    /// by `aeron_uri_find_param_value` (`:343-358`), which scans forward and
+    /// returns the **first** hit.
     pub fn value(&self, key: &str) -> Option<&'a str> {
-        self.params
-            .iter()
-            .find(|param| param.key == key)
-            .map(|param| param.value)
+        let dedicated = matches!(
+            key,
+            "endpoint" | "interface" | "ttl" | "control" | "control-mode" | "tags"
+        );
+        let mut params = self.params.iter();
+        if dedicated {
+            params
+                .rev()
+                .find(|param| param.key == key)
+                .map(|param| param.value)
+        } else {
+            params
+                .find(|param| param.key == key)
+                .map(|param| param.value)
+        }
     }
 
     /// An `int32` parameter (`aeron_uri_get_int32`,
@@ -803,6 +823,35 @@ mod tests {
         assert_eq!(
             Some("1"),
             parse("aeron:ipc?session-id=1|session-id=2").value("session-id")
+        );
+    }
+
+    #[test]
+    fn a_repeated_dedicated_parameter_answers_with_the_last() {
+        // The scanner writes the dedicated UDP fields as it meets them
+        // (`aeron_udp_uri_params_func`, `aeron-client/src/main/c/uri/aeron_uri.c:150-185`),
+        // so a repeat overwrites. The cluster's startup log publication
+        // appends `|control=<own>:0` to a channel that already carries
+        // `control=<own>:<log port>` and needs the wildcard port to win.
+        assert_eq!(
+            Some("127.0.0.1:0"),
+            parse(
+                "aeron:udp?term-length=64m|control-mode=manual|\
+                 control=127.0.0.1:20002|interface=127.0.0.1|\
+                 control-mode=manual|control=127.0.0.1:0"
+            )
+            .value("control"),
+            "the last dedicated value wins"
+        );
+        assert_eq!(
+            Some("localhost:2"),
+            parse("aeron:udp?endpoint=localhost:1|endpoint=localhost:2").value("endpoint")
+        );
+        // An additional parameter keeps the first-hit rule.
+        assert_eq!(
+            Some("1"),
+            parse("aeron:udp?mtu=1|mtu=2").value("mtu"),
+            "an additional parameter is read by `aeron_uri_find_param_value`"
         );
     }
 
