@@ -585,6 +585,24 @@ impl ConsensusModuleConfig {
         // `Context.conclude` (`ConsensusModule.java:2112-2119`): the response
         // stream is per-cluster so two clusters can share one archive.
         archive.control_response_stream_id += cluster_id * 100 + 100;
+        // The local archive client's own message timeout/retry count: the
+        // default is 10 s × 3, and the deployment's values must reach it too,
+        // or the client keeps a 30 s window after the leader disappears.
+        //
+        // The timeout is a duration (`10s`, `500ms`) and the retry count is an
+        // integer, which is the reference's own split
+        // (`AeronArchive.Configuration.messageTimeoutNs` reads a duration,
+        // `messageRetryAttempts` reads an `Integer`).
+        archive.message_timeout_ns =
+            properties.duration_ns("aeron.archive.message.timeout", archive.message_timeout_ns)?;
+        archive.message_retry_attempts =
+            match properties.get("aeron.archive.message.retry.attempts") {
+                None => archive.message_retry_attempts,
+                Some(text) => text.parse().map_err(|_| ConfigProblem::Value {
+                    name: "aeron.archive.message.retry.attempts",
+                    value: text.to_owned(),
+                })?,
+            };
 
         // `aeron.cluster.clock` names a class the reference instantiates. Only
         // the default is implemented, and a deployment that asked for another
@@ -1181,6 +1199,55 @@ mod tests {
             .as_deref()
             .expect("a request channel");
         assert!(request.contains("term-length=64k"), "{request}");
+    }
+
+    #[test]
+    fn the_archive_client_keeps_the_deployments_timeout_and_retry_count() {
+        // The defaults are the reference's: 10 s and 3
+        // (`AERON_ARCHIVE_MESSAGE_TIMEOUT_NS_DEFAULT`,
+        // `MESSAGE_RETRY_ATTEMPTS_DEFAULT`). They are the window a member's
+        // archive client waits in when the leader disappears, so the
+        // deployment's fast-failover values have to reach them.
+        let defaults = ArchiveContext::new();
+        let config = ConsensusModuleConfig::from_properties(&properties()).unwrap();
+        assert_eq!(
+            defaults.message_timeout_ns, config.archive.message_timeout_ns,
+            "the message timeout's default"
+        );
+        assert_eq!(
+            defaults.message_retry_attempts, config.archive.message_retry_attempts,
+            "the retry count's default"
+        );
+
+        let mut source = properties();
+        source
+            .apply_args([
+                "-Daeron.archive.message.timeout=2s".to_owned(),
+                "-Daeron.archive.message.retry.attempts=1".to_owned(),
+            ])
+            .unwrap();
+        let config = ConsensusModuleConfig::from_properties(&source).unwrap();
+        assert_eq!(2_000_000_000, config.archive.message_timeout_ns);
+        assert_eq!(1, config.archive.message_retry_attempts);
+    }
+
+    #[test]
+    fn an_archive_retry_count_that_is_not_an_integer_is_refused() {
+        // A count, not a duration: `1s` has no meaning as a number of offers
+        // and a parser that took it as nanoseconds would promise a billion of
+        // them.
+        let mut source = properties();
+        source
+            .apply_args(["-Daeron.archive.message.retry.attempts=1s".to_owned()])
+            .unwrap();
+        let problem = ConsensusModuleConfig::from_properties(&source).unwrap_err();
+        assert_eq!(
+            ConfigProblem::Value {
+                name: "aeron.archive.message.retry.attempts",
+                value: "1s".to_owned(),
+            },
+            problem
+        );
     }
 
     #[test]
