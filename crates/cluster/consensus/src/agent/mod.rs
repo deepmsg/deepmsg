@@ -3436,7 +3436,12 @@ impl ElectionHost for ConsensusModuleAgent {
             Role::Leader,
         )?;
 
-        self.live_log_destination = local_log_channel;
+        // `localLogChannel` is the reference's **service** channel
+        // (`:1718-1720`), not the log subscription's MDS destination
+        // (`liveLogDestination`, set by `Election.addLiveLogDestination`).
+        // Keeping them apart is load-bearing: `prepareForNewLeadership`
+        // removes `liveLogDestination` from the driver, and a field that the
+        // leader's join overwrote with the spy channel cannot name it.
         self.last_append_position = log_position;
 
         Ok(())
@@ -4107,7 +4112,10 @@ impl ElectionHost for ConsensusModuleAgent {
             ClusterControlToggle::activate(&self.client, self.counters.control_toggle);
         } else {
             self.time_of_last_log_update_ns = now_ns;
-            self.live_log_destination.clear();
+            // `ConsensusModuleAgent.java:1933-1938` clears `localLogChannel`
+            // here, not `liveLogDestination`: the MDS destination the election
+            // added must survive to the next `prepareForNewLeadership`, which
+            // is what removes it from the driver.
         }
         NodeControlToggle::activate(&self.client, self.counters.node_control_toggle);
 
@@ -5287,7 +5295,7 @@ impl ConsensusModuleAgent {
         // destination that is already gone is not a reason to stop the agent.
         let _ = self
             .client
-            .remove_destination(registration_id, destination, COMMAND_TIMEOUT);
+            .remove_rcv_destination(registration_id, destination, COMMAND_TIMEOUT);
     }
 
     /// `connectIngress` (`ConsensusModuleAgent.java:3419-3447`): the ingress
