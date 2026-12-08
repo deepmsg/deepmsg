@@ -3806,7 +3806,20 @@ impl ElectionHost for ConsensusModuleAgent {
                     .max(self.log_recording_stop_position),
                 None => self.last_append_position,
             };
-            self.time_of_last_leader_update_ns = now_ns;
+            // `timeOfLastAppendPositionUpdateNs = nowNs` (`:1389`), beside
+            // `lastAppendPosition = getLastAppendedPosition()` (`:1388`). This
+            // is the **append-position** clock, not the leader clock: the
+            // canvass's non-extended deadline is `timeOfLastLeaderUpdateNs +
+            // leaderHeartbeatTimeoutNs` (`Election.java:703-706`), and the
+            // reference refreshes the leader clock only on a leadership term
+            // or a commit position (`:1043`, `:1115`), never here. Refreshing
+            // it in the prepare moves that deadline a whole heartbeat timeout
+            // past the election's start, because the prepare is handed the
+            // election's own `nowNs`: measured 2026-12-07, a killed leader
+            // took 21.9 s on this build against 11.9 s on the Java reference
+            // under the same 10 s timers, with the new candidate appearing at
+            // t≈20 s instead of t≈10 s.
+            self.time_of_last_append_position_update_ns = now_ns;
         }
 
         self.restore_uncommitted_entries(log_position);
